@@ -1,11 +1,14 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:routeguard_cross_app/core/database/local_database.dart';
 import 'package:routeguard_cross_app/core/localization/app_strings.dart';
+import 'package:routeguard_cross_app/core/network/road_routing_service.dart';
 import 'package:routeguard_cross_app/core/utils/session_manager.dart';
 import 'package:routeguard_cross_app/features/alerts/models/safety_alert.dart';
 import 'package:routeguard_cross_app/features/auth/presentation/login_screen.dart';
@@ -349,6 +352,158 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Copiar Reporte CSV'), findsOneWidget);
+    });
+
+    test('RoadRoutingService falls back to OSRM mirror with User-Agent when primary fails', () async {
+      final calledHosts = <String>[];
+      String? seenUserAgent;
+      final routing = RoadRoutingService(
+        client: MockClient((req) async {
+          calledHosts.add(req.url.host);
+          seenUserAgent = req.headers['User-Agent'];
+          if (req.url.host == 'router.project-osrm.org') {
+            return http.Response('Service Unavailable', 503);
+          }
+          return http.Response(
+            jsonEncode({
+              'routes': [
+                {
+                  'distance': 1850.0,
+                  'duration': 240.0,
+                  'geometry': {
+                    'coordinates': [
+                      [-77.0280, -12.0920],
+                      [-77.0315, -12.0940],
+                      [-77.0360, -12.0960],
+                      [-77.0420, -12.1020],
+                    ],
+                  },
+                },
+              ],
+            }),
+            200,
+          );
+        }),
+      );
+
+      final result = await routing.getRoadRoute(const [
+        LatLng(-12.0920, -77.0280),
+        LatLng(-12.1020, -77.0420),
+      ]);
+
+      expect(calledHosts, contains('router.project-osrm.org'));
+      expect(calledHosts, contains('routing.openstreetmap.de'));
+      expect(seenUserAgent, isNotEmpty);
+      expect(result, isNotNull);
+      expect(result!.path.length, 4);
+    });
+
+    testWidgets('LiveTrackingScreen collapses and expands floating driver card',
+        (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1080, 2400);
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
+
+      SharedPreferences.setMockInitialValues({'role': 'PARENT', 'auth_token': 'tok'});
+      final prefs = await SharedPreferences.getInstance();
+      final sessionManager = SessionManager(prefs);
+
+      final mockRepo = TrackingRepository(
+        client: MockClient((_) async => http.Response('offline', 503)),
+      );
+      final mockRouting = RoadRoutingService(
+        client: MockClient((_) async => http.Response(
+              jsonEncode({
+                'routes': [
+                  {
+                    'distance': 1400.0,
+                    'duration': 180.0,
+                    'geometry': {
+                      'coordinates': [
+                        [-77.0280, -12.0920],
+                        [-77.0300, -12.0980],
+                        [-77.0320, -12.1050],
+                        [-77.0350, -12.1120],
+                      ],
+                    },
+                  },
+                ],
+              }),
+              200,
+            )),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: LiveTrackingScreen(
+            sessionManager: sessionManager,
+            repository: mockRepo,
+            routingService: mockRouting,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Expanded by default
+      expect(find.text('Ver / Verificar Docs'), findsOneWidget);
+
+      // Collapse panel to uncover the map
+      await tester.tap(find.byKey(const ValueKey('tracking_panel_toggle')));
+      await tester.pumpAndSettle();
+      expect(find.text('Ver / Verificar Docs'), findsNothing);
+
+      // Expand panel again
+      await tester.tap(find.byKey(const ValueKey('tracking_panel_toggle')));
+      await tester.pumpAndSettle();
+      expect(find.text('Ver / Verificar Docs'), findsOneWidget);
+    });
+
+    testWidgets('DriverTripScreen draws road-following polyline via RoadRoutingService',
+        (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1080, 2400);
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
+
+      SharedPreferences.setMockInitialValues({'role': 'DRIVER', 'auth_token': 'mock_driver'});
+      final mockRepo = TrackingRepository(
+        client: MockClient((_) async => http.Response('offline', 503)),
+      );
+      final mockRouting = RoadRoutingService(
+        client: MockClient((_) async => http.Response(
+              jsonEncode({
+                'routes': [
+                  {
+                    'distance': 2200.0,
+                    'duration': 300.0,
+                    'geometry': {
+                      'coordinates': [
+                        [-77.0280, -12.0920],
+                        [-77.0305, -12.0935],
+                        [-77.0330, -12.0950],
+                        [-77.0360, -12.0960],
+                        [-77.0390, -12.0990],
+                        [-77.0420, -12.1020],
+                      ],
+                    },
+                  },
+                ],
+              }),
+              200,
+            )),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DriverTripScreen(
+            repository: mockRepo,
+            routingService: mockRouting,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final polylineLayer = tester.widget<PolylineLayer>(find.byType(PolylineLayer));
+      expect(polylineLayer.polylines.first.points.length, 6);
     });
   });
 }

@@ -29,8 +29,12 @@ class ArrivalEstimateResult {
 /// matching the OpenStreetMap tiles used by flutter_map.
 class RoadRoutingService {
   static const String _mapboxToken = String.fromEnvironment('MAPBOX_ACCESS_TOKEN');
-  static const Duration _timeout = Duration(seconds: 8);
-  static const Duration _failureCooldown = Duration(seconds: 20);
+  static const Duration _timeout = Duration(seconds: 10);
+  static const Duration _failureCooldown = Duration(seconds: 15);
+  static const Map<String, String> _requestHeaders = {
+    'Accept': 'application/json',
+    'User-Agent': 'RouteGuardCrossApp/1.0 (https://routeguard.upc.edu.pe)',
+  };
 
   final http.Client _client;
   final Map<String, RoadRouteResult> _routeCache = {};
@@ -44,7 +48,10 @@ class RoadRoutingService {
       .map((p) => '${p.latitude.toStringAsFixed(5)},${p.longitude.toStringAsFixed(5)}')
       .join(';');
 
-  Future<RoadRouteResult?> getRoadRoute(List<LatLng> points) async {
+  Future<RoadRouteResult?> getRoadRoute(
+    List<LatLng> points, {
+    bool forceRetry = false,
+  }) async {
     if (points.length < 2) return null;
 
     // Deduplicate consecutive identical points
@@ -62,9 +69,13 @@ class RoadRoutingService {
     final cached = _routeCache[key];
     if (cached != null) return cached;
 
-    final failedAt = _failedKeys[key];
-    if (failedAt != null && DateTime.now().difference(failedAt) < _failureCooldown) {
-      return null;
+    if (forceRetry) {
+      _failedKeys.remove(key);
+    } else {
+      final failedAt = _failedKeys[key];
+      if (failedAt != null && DateTime.now().difference(failedAt) < _failureCooldown) {
+        return null;
+      }
     }
 
     final coordsPath = cleaned.map((p) => '${p.longitude},${p.latitude}').join(';');
@@ -82,7 +93,7 @@ class RoadRoutingService {
       }
     }
 
-    // 2. OSRM public driving router (OpenStreetMap road network, zero-key)
+    // 2. Primary OSRM public driving router (OpenStreetMap road network, zero-key)
     final osrmUri = Uri.parse(
       'https://router.project-osrm.org/route/v1/driving/$coordsPath'
       '?overview=full&geometries=geojson',
@@ -91,6 +102,17 @@ class RoadRoutingService {
     if (osrmResult != null) {
       _routeCache[key] = osrmResult;
       return osrmResult;
+    }
+
+    // 3. Secondary OSRM car mirror when primary public OSRM throttles or times out
+    final mirrorUri = Uri.parse(
+      'https://routing.openstreetmap.de/routed-car/route/v1/driving/$coordsPath'
+      '?overview=full&geometries=geojson',
+    );
+    final mirrorResult = await _fetchGeoJsonRoute(mirrorUri);
+    if (mirrorResult != null) {
+      _routeCache[key] = mirrorResult;
+      return mirrorResult;
     }
 
     _failedKeys[key] = DateTime.now();
@@ -111,7 +133,7 @@ class RoadRoutingService {
     try {
       final response = await _client.get(
         uri,
-        headers: {'Accept': 'application/json'},
+        headers: _requestHeaders,
       ).timeout(_timeout);
       if (response.statusCode != 200) return null;
       final decoded = jsonDecode(response.body);

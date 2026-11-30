@@ -43,6 +43,7 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen> {
   ArrivalEstimateResult? _nextStopArrival;
   bool _hasActiveTrip = true;
   bool _isLoading = true;
+  bool _isPanelExpanded = true;
 
   // US-09 Early Absence state
   String? _activeAbsenceChild;
@@ -59,7 +60,25 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen> {
     _loadTrackingData();
   }
 
-  Future<void> _loadTrackingData() async {
+  void _fitCameraToRoute() {
+    if (!mounted) return;
+    final pts = <LatLng>[
+      if (_telemetry != null)
+        LatLng(_telemetry!.currentLatitude, _telemetry!.currentLongitude),
+      ..._stops.map((s) => LatLng(s.latitude, s.longitude)),
+    ];
+    if (pts.length < 2) return;
+    try {
+      _mapController.fitCamera(
+        CameraFit.bounds(
+          bounds: LatLngBounds.fromPoints(pts),
+          padding: EdgeInsets.fromLTRB(40, 60, 40, _isPanelExpanded ? 240 : 96),
+        ),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _loadTrackingData({bool forceRetry = false}) async {
     setState(() => _isLoading = true);
     final token = widget.sessionManager.token ?? '';
     final result = await _repository.getParentActiveTrip(
@@ -69,14 +88,25 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen> {
       sessionManager: widget.sessionManager,
     );
 
+    final sortedStops = result.stops.toList()
+      ..sort((a, b) => a.order.compareTo(b.order));
+
     List<LatLng>? roadPath;
     ArrivalEstimateResult? arrival;
-    if (result.hasActiveTrip && result.stops.length >= 2) {
-      final stopCoords = result.stops.map((s) => LatLng(s.latitude, s.longitude)).toList();
-      final road = await _routingService.getRoadRoute(stopCoords);
-      roadPath = road?.path;
+    if (result.hasActiveTrip) {
+      final routePts = sortedStops.length >= 2
+          ? sortedStops.map((s) => LatLng(s.latitude, s.longitude)).toList()
+          : [
+              if (result.telemetry != null)
+                LatLng(result.telemetry!.currentLatitude, result.telemetry!.currentLongitude),
+              ...sortedStops.map((s) => LatLng(s.latitude, s.longitude)),
+            ];
+      if (routePts.length >= 2) {
+        final road = await _routingService.getRoadRoute(routePts, forceRetry: forceRetry);
+        roadPath = road?.path;
+      }
 
-      final nextStop = result.stops.where((s) => !s.isPickedUp).firstOrNull;
+      final nextStop = sortedStops.where((s) => !s.isPickedUp).firstOrNull;
       if (nextStop != null && result.telemetry != null) {
         arrival = await _routingService.estimateArrival(
           LatLng(result.telemetry!.currentLatitude, result.telemetry!.currentLongitude),
@@ -89,11 +119,12 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen> {
       setState(() {
         _hasActiveTrip = result.hasActiveTrip;
         _telemetry = result.telemetry;
-        _stops = result.stops;
+        _stops = sortedStops;
         _roadPath = roadPath;
         _nextStopArrival = arrival;
         _isLoading = false;
       });
+      WidgetsBinding.instance.addPostFrameCallback((_) => _fitCameraToRoute());
     }
   }
 
@@ -674,7 +705,7 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen> {
               IconButton(
                 icon: const Icon(Icons.refresh),
                 tooltip: AppStrings.tr('tracking_tooltip_refresh'),
-                onPressed: _loadTrackingData,
+                onPressed: () => _loadTrackingData(forceRetry: true),
               ),
             ],
           ),
@@ -729,6 +760,7 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen> {
                       options: MapOptions(
                         initialCenter: busPos,
                         initialZoom: 14.5,
+                        onMapReady: _fitCameraToRoute,
                       ),
                       children: [
                         TileLayer(
@@ -843,50 +875,111 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen> {
                       child: Card(
                         elevation: 6,
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            maxHeight: MediaQuery.of(context).size.height * 0.56,
-                          ),
-                          child: SingleChildScrollView(
-                            padding: const EdgeInsets.all(16),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    Row(
+                        child: AnimatedSize(
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeInOut,
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxHeight: _isPanelExpanded
+                                  ? MediaQuery.of(context).size.height * 0.56
+                                  : 78,
+                            ),
+                            child: SingleChildScrollView(
+                              padding: EdgeInsets.fromLTRB(16, 10, 16, _isPanelExpanded ? 16 : 10),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  InkWell(
+                                    borderRadius: BorderRadius.circular(12),
+                                    onTap: () {
+                                      setState(() => _isPanelExpanded = !_isPanelExpanded);
+                                      WidgetsBinding.instance.addPostFrameCallback((_) => _fitCameraToRoute());
+                                    },
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
                                       children: [
-                                        Container(
-                                          width: 10,
-                                          height: 10,
-                                          decoration: const BoxDecoration(
-                                            color: Color(0xFF10B981),
-                                            shape: BoxShape.circle,
+                                        Center(
+                                          child: Container(
+                                            width: 36,
+                                            height: 4,
+                                            margin: const EdgeInsets.only(bottom: 6),
+                                            decoration: BoxDecoration(
+                                              color: Colors.grey.shade300,
+                                              borderRadius: BorderRadius.circular(2),
+                                            ),
                                           ),
                                         ),
-                                        const SizedBox(width: 8),
-                                        Text(
-                                          AppStrings.tr('tracking_trip_in_progress'),
-                                          style: const TextStyle(
-                                            fontSize: 13,
-                                            fontWeight: FontWeight.bold,
-                                            color: Color(0xFF047857),
-                                            letterSpacing: 0.5,
-                                          ),
+                                        Row(
+                                          children: [
+                                            Container(
+                                              width: 10,
+                                              height: 10,
+                                              decoration: const BoxDecoration(
+                                                color: Color(0xFF10B981),
+                                                shape: BoxShape.circle,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: Text(
+                                                _isPanelExpanded
+                                                    ? AppStrings.tr('tracking_trip_in_progress')
+                                                    : '${AppStrings.tr('tracking_trip_in_progress')} · ${_telemetry?.driverName ?? 'Carlos Ramirez'}',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 13,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: Color(0xFF047857),
+                                                  letterSpacing: 0.3,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                            Text(
+                                              '${_telemetry?.speedKmh ?? 0} km/h',
+                                              style: const TextStyle(
+                                                fontSize: 13,
+                                                fontWeight: FontWeight.bold,
+                                                color: AppTheme.primaryNavy,
+                                              ),
+                                            ),
+                                            if (!_isPanelExpanded)
+                                              IconButton(
+                                                visualDensity: VisualDensity.compact,
+                                                padding: EdgeInsets.zero,
+                                                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                                icon: const Icon(Icons.phone, color: Colors.green, size: 18),
+                                                tooltip: AppStrings.tr('tracking_tooltip_call'),
+                                                onPressed: _callDriver,
+                                              ),
+                                            IconButton(
+                                              key: const ValueKey('tracking_panel_toggle'),
+                                              visualDensity: VisualDensity.compact,
+                                              padding: EdgeInsets.zero,
+                                              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                              icon: Icon(
+                                                _isPanelExpanded
+                                                    ? Icons.keyboard_arrow_down_rounded
+                                                    : Icons.keyboard_arrow_up_rounded,
+                                                color: AppTheme.primaryNavy,
+                                              ),
+                                              tooltip: AppStrings.tr(
+                                                _isPanelExpanded
+                                                    ? 'tracking_collapse_panel'
+                                                    : 'tracking_expand_panel',
+                                              ),
+                                              onPressed: () {
+                                                setState(() => _isPanelExpanded = !_isPanelExpanded);
+                                                WidgetsBinding.instance.addPostFrameCallback((_) => _fitCameraToRoute());
+                                              },
+                                            ),
+                                          ],
                                         ),
                                       ],
                                     ),
-                                    Text(
-                                      '${_telemetry?.speedKmh ?? 0} km/h',
-                                      style: const TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.bold,
-                                        color: AppTheme.primaryNavy,
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                                  ),
+                                  if (_isPanelExpanded) ...[
                                 if ((_telemetry?.speedKmh ?? 0) <= 0) ...[
                                   const SizedBox(height: 8),
                                   Container(
@@ -1161,7 +1254,8 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen> {
                                         userId: widget.sessionManager.userId ?? '',
                                         userName: widget.sessionManager.fullName,
                                         userRole: widget.sessionManager.role,
-                                        routeId: _telemetry?.routeId,
+                                        routeId: _telemetry?.routeId ??
+                                            'f0000000-0000-0000-0000-000000000001',
                                       ),
                                     ),
                                   ],
@@ -1186,7 +1280,9 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen> {
                                     onPressed: _callDriver,
                                   ),
                                 ),
-                              ],
+                                  ],
+                                ],
+                              ),
                             ),
                           ),
                         ),

@@ -21,29 +21,64 @@ enum DriverTripState { inProgress, finished, cancelled }
 
 class DriverTripScreen extends StatefulWidget {
   final TrackingRepository? repository;
+  final RoadRoutingService? routingService;
 
-  const DriverTripScreen({super.key, this.repository});
+  const DriverTripScreen({super.key, this.repository, this.routingService});
 
   @override
   State<DriverTripScreen> createState() => _DriverTripScreenState();
 }
 
 class _DriverTripScreenState extends State<DriverTripScreen> {
+  static final List<StudentStop> _offlineDemoStops = [
+    StudentStop(
+      id: 'drv_demo_1',
+      studentName: 'Parada 1: Av. Javier Prado Este',
+      address: 'Av. Javier Prado Este 2450, San Borja',
+      latitude: -12.0920,
+      longitude: -77.0280,
+      estimatedTime: '07:15',
+      isPickedUp: true,
+      order: 1,
+    ),
+    StudentStop(
+      id: 'drv_demo_2',
+      studentName: 'Parada 2: Av. Aviación 1400',
+      address: 'Av. Aviación 1400, San Borja',
+      latitude: -12.0960,
+      longitude: -77.0360,
+      estimatedTime: '07:25',
+      isPickedUp: false,
+      order: 2,
+    ),
+    StudentStop(
+      id: 'drv_demo_3',
+      studentName: 'Colegio San Borja (Destino)',
+      address: 'Av. San Borja Norte 650, San Borja',
+      latitude: -12.1020,
+      longitude: -77.0420,
+      estimatedTime: '07:35',
+      isPickedUp: false,
+      order: 3,
+    ),
+  ];
+
   String _activeTripId = 'TRP-2026-08';
   String? _activeRouteId;
   String? _liveRouteName;
   String? _liveVehiclePlate;
-  LatLng _busPos = const LatLng(-12.0898, -77.0055);
+  LatLng _busPos = const LatLng(-12.0920, -77.0280);
   double _speedKmh = 35.0;
-  List<StudentStop> _stops = const [];
+  List<StudentStop> _stops = _offlineDemoStops;
   List<LatLng>? _roadPath;
   List<RouteModel> _assignedRoutes = const [];
   String? _selectedStartRouteId;
   bool _awaitingTripStart = false;
 
   late final TrackingRepository _repository;
-  final RoadRoutingService _routingService = RoadRoutingService.instance;
+  late final RoadRoutingService _routingService;
   final PlatformFeaturesRepository _platformRepo = PlatformFeaturesRepository();
+  final MapController _mapController = MapController();
   final List<DriverPassenger> _passengers = DriverPassenger.getInitialRoster();
   SessionManager? _session;
   Map<String, Object?>? _vehicleDocs;
@@ -58,7 +93,37 @@ class _DriverTripScreenState extends State<DriverTripScreen> {
   void initState() {
     super.initState();
     _repository = widget.repository ?? TrackingRepository();
+    _routingService = widget.routingService ?? RoadRoutingService.instance;
     _loadSessionAndDocs();
+  }
+
+  void _fitMapToRoute() {
+    if (!mounted) return;
+    final pts = <LatLng>[
+      _busPos,
+      ..._stops.map((s) => LatLng(s.latitude, s.longitude)),
+    ];
+    if (pts.length < 2) return;
+    try {
+      _mapController.fitCamera(
+        CameraFit.bounds(
+          bounds: LatLngBounds.fromPoints(pts),
+          padding: const EdgeInsets.all(36),
+        ),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _refreshRoadPath({bool forceRetry = false}) async {
+    final sorted = _stops.toList()..sort((a, b) => a.order.compareTo(b.order));
+    final pts = sorted.length >= 2
+        ? sorted.map((s) => LatLng(s.latitude, s.longitude)).toList()
+        : [_busPos, ...sorted.map((s) => LatLng(s.latitude, s.longitude))];
+    if (pts.length < 2) return;
+    final result = await _routingService.getRoadRoute(pts, forceRetry: forceRetry);
+    if (mounted && result != null && result.path.length >= 2) {
+      setState(() => _roadPath = result.path);
+    }
   }
 
   Future<void> _loadSessionAndDocs() async {
@@ -68,6 +133,10 @@ class _DriverTripScreenState extends State<DriverTripScreen> {
       final docs = await _platformRepo.loadPrimaryVehicleDocs(token);
       DriverActiveTripResult? driverTrip;
       List<LatLng>? roadPath;
+      List<LatLng> routePts = _offlineDemoStops
+          .map((s) => LatLng(s.latitude, s.longitude))
+          .toList();
+
       if (token.isNotEmpty) {
         driverTrip = await _repository.getDriverActiveTrip(
           token,
@@ -78,27 +147,26 @@ class _DriverTripScreenState extends State<DriverTripScreen> {
         );
         if (!driverTrip.isOfflineFallback) {
           if (driverTrip.hasActiveTrip) {
+            final sortedStops = driverTrip.stops.toList()
+              ..sort((a, b) => a.order.compareTo(b.order));
             final start = LatLng(
-              driverTrip.currentLatitude ?? -12.0898,
-              driverTrip.currentLongitude ?? -77.0055,
+              driverTrip.currentLatitude ?? _busPos.latitude,
+              driverTrip.currentLongitude ?? _busPos.longitude,
             );
-            final routePts = <LatLng>[
-              start,
-              ...driverTrip.stops.map((s) => LatLng(s.latitude, s.longitude)),
-            ];
-            if (routePts.length >= 2) {
-              roadPath = (await _routingService.getRoadRoute(routePts))?.path;
-            }
+            routePts = sortedStops.length >= 2
+                ? sortedStops.map((s) => LatLng(s.latitude, s.longitude)).toList()
+                : <LatLng>[start, ...sortedStops.map((s) => LatLng(s.latitude, s.longitude))];
           } else if (driverTrip.assignedRoutes.isNotEmpty) {
             final firstRoute = driverTrip.assignedRoutes.first;
-            final wpPts = firstRoute.waypoints
+            routePts = firstRoute.waypoints
                 .map((w) => LatLng(w.latitude, w.longitude))
                 .toList();
-            if (wpPts.length >= 2) {
-              roadPath = (await _routingService.getRoadRoute(wpPts))?.path;
-            }
           }
         }
+      }
+
+      if (routePts.length >= 2) {
+        roadPath = (await _routingService.getRoadRoute(routePts))?.path;
       }
 
       if (mounted) {
@@ -113,7 +181,8 @@ class _DriverTripScreenState extends State<DriverTripScreen> {
               _liveRouteName = driverTrip.routeName;
               _liveVehiclePlate = driverTrip.vehiclePlate;
               _speedKmh = driverTrip.speedKmh ?? 32.0;
-              _stops = driverTrip.stops;
+              _stops = driverTrip.stops.toList()
+                ..sort((a, b) => a.order.compareTo(b.order));
               if (driverTrip.currentLatitude != null &&
                   driverTrip.currentLongitude != null) {
                 _busPos = LatLng(
@@ -158,8 +227,13 @@ class _DriverTripScreenState extends State<DriverTripScreen> {
                 _roadPath = roadPath;
               }
             }
+          } else {
+            _stops = _offlineDemoStops;
+            _busPos = const LatLng(-12.0920, -77.0280);
+            _roadPath = roadPath;
           }
         });
+        WidgetsBinding.instance.addPostFrameCallback((_) => _fitMapToRoute());
       }
     } catch (_) {}
   }
@@ -996,9 +1070,11 @@ class _DriverTripScreenState extends State<DriverTripScreen> {
                   child: Stack(
                     children: [
                       FlutterMap(
+                        mapController: _mapController,
                         options: MapOptions(
                           initialCenter: _busPos,
                           initialZoom: 14.5,
+                          onMapReady: _fitMapToRoute,
                         ),
                         children: [
                           TileLayer(
@@ -1110,6 +1186,25 @@ class _DriverTripScreenState extends State<DriverTripScreen> {
                                 style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.green),
                               ),
                             ],
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        bottom: 10,
+                        right: 10,
+                        child: Material(
+                          color: Colors.white.withValues(alpha: 0.92),
+                          shape: const CircleBorder(),
+                          elevation: 2,
+                          child: IconButton(
+                            visualDensity: VisualDensity.compact,
+                            iconSize: 18,
+                            icon: const Icon(Icons.alt_route_rounded, color: AppTheme.primaryNavy),
+                            tooltip: AppStrings.tr('tracking_tooltip_refresh'),
+                            onPressed: () {
+                              _refreshRoadPath(forceRetry: true);
+                              _fitMapToRoute();
+                            },
                           ),
                         ),
                       ),
@@ -1363,7 +1458,8 @@ class _DriverTripScreenState extends State<DriverTripScreen> {
                               userId: _session?.userId ?? 'driver',
                               userName: _session?.fullName ?? 'Carlos Ramirez',
                               userRole: 'DRIVER',
-                              routeId: _activeRouteId,
+                              routeId: _activeRouteId ??
+                                  'f0000000-0000-0000-0000-000000000001',
                             ),
                           ),
                           ActionChip(
